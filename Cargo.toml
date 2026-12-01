@@ -1,0 +1,23 @@
+[package]
+name = "chromaforge-convert-on-import"
+description = "Converts raw files to DNG as they are imported, with the built-in converter or an installed one"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+authors = ["emmertex"]
+repository = "https://github.com/emmertex/chromaforge-convert-on-import"
+publish = false
+
+[lib]
+# cdylib: the plug-in; rlib: the unit tests of its logic run natively
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+# The guest SDK at the commit whose host features this plug-in uses (keep plugin-stamp at the same rev).
+lcc-plugin-sdk = { git = "https://github.com/emmertex/chromaforge", rev = "e3433d7cca02e57f83583ea0bcd2790ba4b6fb97" }
+
+[profile.release]
+opt-level = "s"
+panic = "abort"
+lto = true
+strip = true

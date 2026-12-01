@@ -1,0 +1,69 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Rust toolchain with the wasm32 target
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy,rustfmt --target wasm32-unknown-unknown
+          rustup default stable
+
+      - name: The SDK's rev (plugin-stamp is installed at the same one)
+        id: sdk
+        run: |
+          rev=$(grep -oP 'lcc-plugin-sdk\s*=.*rev\s*=\s*"\K[0-9a-f]{40}' Cargo.toml)
+          test -n "$rev"
+          echo "rev=$rev" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            ~/.cargo/bin/plugin-stamp
+            target
+          key: ${{ runner.os }}-${{ steps.sdk.outputs.rev }}-${{ hashFiles('Cargo.toml', 'Cargo.lock') }}
+
+      - name: Format
+        run: cargo fmt --check
+
+      - name: Clippy (native and wasm32)
+        run: |
+          cargo clippy --all-targets -- -D warnings
+          cargo clippy --release --target wasm32-unknown-unknown -- -D warnings
+
+      - name: Unit tests
+        run: cargo test
+
+      - name: Build the plug-in
+        run: cargo build --release --target wasm32-unknown-unknown
+
+      - name: Install plugin-stamp
+        run: |
+          if ! command -v plugin-stamp >/dev/null; then
+            cargo install --locked --git https://github.com/emmertex/chromaforge --rev ${{ steps.sdk.outputs.rev }} plugin-stamp
+          fi
+
+      - name: Stamp and check the stamp
+        run: |
+          mkdir -p dist
+          plugin-stamp target/wasm32-unknown-unknown/release/chromaforge_convert_on_import.wasm -o dist/convert-on-import.wasm
+          plugin-stamp --check dist/convert-on-import.wasm
+          sha256sum dist/convert-on-import.wasm
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: convert-on-import-stamped-unsigned
+          path: dist/convert-on-import.wasm
