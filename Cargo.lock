@@ -18,7 +18,7 @@ checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 [[package]]
 name = "lcc-plugin-sdk"
 version = "0.1.0"
-source = "git+https://github.com/emmertex/chromaforge?rev=e3433d7cca02e57f83583ea0bcd2790ba4b6fb97#e3433d7cca02e57f83583ea0bcd2790ba4b6fb97"
+source = "git+https://github.com/emmertex/chromaforge?rev=ed8459b081dadd7bf596c90cfc47b6e6085e75c9#ed8459b081dadd7bf596c90cfc47b6e6085e75c9"
 dependencies = [
  "serde_json",
 ]

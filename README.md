@@ -13,13 +13,16 @@ Licence: GPL-3.0-or-later (see `LICENSE`).
 For each file an import is about to read (the `beforeImport` hook):
 
 1. If the file's extension is not in either list in the settings, the file imports as it is.
-2. If the import adds files where they are (instead of copying or moving them into the library), the
+2. If nobody started the import in the app (Auto Import, a watched folder, tethering, the camera
+   roll, sync, or an import an agent or another plug-in starts) and *Convert unattended imports
+   too* is off, the file imports as it is. Chromaforge tells the plug-in which imports these are.
+3. If the import adds files where they are (instead of copying or moving them into the library), the
    file imports as it is. A converted copy would sit in a scratch folder that is deleted after the
    import.
-3. If this very raw (same name, size and modification time) was converted on an earlier import and
+4. If this very raw (same name, size and modification time) was converted on an earlier import and
    its DNG is still in the library (not in Recently Deleted), the file is skipped. See
    [Importing the same card again](#importing-the-same-card-again).
-4. Otherwise the file is converted into the import's scratch folder:
+5. Otherwise the file is converted into the import's scratch folder:
    - **built-in**: Chromaforge's own lossless DNG writer (`convert.toDng`). The app checks that the
      DNG decodes to the same raw data before it is used.
    - **external**: the converter chosen in the settings, run to its end (`program.run`). A non-zero
@@ -28,12 +31,13 @@ For each file an import is about to read (the `beforeImport` hook):
      converter that stopped halfway can't replace the original. On macOS, where Chromaforge starts
      Adobe DNG Converter with `open`, no exit code is reported, and this check is all there is. The
      DNG is copied out of the run folder with a verified copy.
-5. If *Keep a copy of each original* is on, the original is copied (and checked) into the folder
+6. If *Keep a copy of each original* is on, the original is copied (and checked) into the folder
    you chose. If the same file is already there (same name or a numbered name, same size, same
    first and last 64 KiB), nothing is copied. A different file is never overwritten: it gets a
    numbered name (`IMG_0001-2.CR3`).
-6. The plug-in answers `{"replace": <dng>, "temporary": true}`. The import copies the DNG into the
-   library and Chromaforge then deletes the scratch copy.
+7. The plug-in answers `{"replace": <dng>, "temporary": true}`. The import copies the DNG into the
+   library and Chromaforge then deletes the scratch copy. The raw's XMP sidecar and companion JPEG
+   go with the DNG, as they would with the raw.
 
 After each imported batch (the `afterImport` hook), every photo whose file has a listed extension
 gets a read-only **DNG conversion** field (Metadata panel ▸ Plug-in fields): *Converted from
@@ -42,19 +46,20 @@ it (Rules ▸ Plug-in Fields), to find photos that were not converted before you
 listed file imported unconverted, the import's report says how many. A short background task
 writes the field values, so they appear a moment after the import.
 
+Only then is a conversion final: the log's "converted" line is written once Chromaforge has
+imported the DNG in the raw's place. If the DNG fails to import after all, Chromaforge imports the
+original instead; the photo is then marked *Not converted*, the log says why, and the copy of the
+original kept for that conversion is removed again (a copy that was already in the folder before
+stays).
+
 The plug-in never touches the original file at the import's source.
 
-### What a converted photo does not get
+### Sidecars and companion JPEGs
 
-The import looks for an XMP sidecar and a companion JPEG beside the file it reads, which is now the
-DNG in the scratch folder. So for a converted photo:
-
-- an XMP sidecar beside the raw (`IMG_0001.xmp` or `IMG_0001.CR3.xmp`) is not read. Ratings,
-  labels, keywords or edits made in another app are not imported with the DNG;
-- a JPEG shot alongside the raw is not paired with it as its companion.
-
-The plug-in can't copy these files itself: it can read the file being imported, not the files
-beside it. If you need them, leave that extension out of the lists for that import.
+A converted photo gets the same XMP sidecar (`IMG_0001.xmp` or `IMG_0001.CR3.xmp`) and the same
+companion JPEG as the raw would have: Chromaforge looks for them beside the file the import found,
+not beside the DNG in the scratch folder. Ratings, labels, keywords and edits from another app come
+with the DNG.
 
 ### Importing the same card again
 
@@ -75,23 +80,24 @@ to re-import from) or that have no modification time.
 | Convert with the built-in DNG converter | Extensions, comma-separated (`cr2, nef, arw`). Case and a leading dot don't matter. |
 | Convert with the external converter | Extensions for the installed converter. If an extension is in both lists, the built-in converter is used. |
 | External converter | `DNGLab` (Windows and Linux only: `dnglab convert <raw> <out.dng>`) or `Adobe DNG Converter` (macOS, Windows: `-c -d <folder> -o out.dng <raw>`). DNGLab is the default, so on macOS choose Adobe DNG Converter. Chromaforge can only name a macOS program by its app bundle, and DNGLab has none. |
+| Convert unattended imports too | Off by default. Imports nobody started in the app (Auto Import, watched folders, tethering, the camera roll, sync, imports agents or plug-ins start) import listed raws unconverted, marked *Not converted*. Turn it on to convert those too. |
 | Keep a copy of each original raw that is converted | Off by default. When it is on and no folder is chosen, nothing is converted. Files are never converted without a copy you asked for. |
 | Folder for the kept originals | A folder you choose on the Settings tab. Choosing it grants the plug-in read and write access to that folder only. |
 
 Both lists are empty when the plug-in is installed, so it does nothing until you list extensions.
 
 **Show Converter Setup…** (File ▸ Plug-ins ▸ Convert on Import) shows which extensions go to which
-converter, whether the external converter is installed and allowed, where originals go, and what a
-conversion does not carry over.
+converter, whether the external converter is installed and allowed, whether unattended imports are
+converted, and where originals go.
 
 ## Permissions
 
 | Asked for | Why |
 |---|---|
-| Program **DNGLab** (`dnglab.exe` / `dnglab`), *may run during imports* | The external converter, when you choose it. This is a standing grant (`hooks: true`): once you allow it, it runs during every import, including watched folders and Auto Import, without asking again. |
+| Program **DNGLab** (`dnglab.exe` / `dnglab`), *may run during imports* | The external converter, when you choose it. This is a standing grant (`hooks: true`): once you allow it, it runs during every import the plug-in converts (unattended ones too when *Convert unattended imports too* is on) without asking again. |
 | Program **Adobe DNG Converter** (`com.adobe.DNGConverter` / `Adobe DNG Converter.exe`), *may run during imports* | As above, for the other converter. Allow only the one you use. |
 | Read the catalog (read-only) | Only to check whether the photo a raw became on an earlier import is still in the library, before skipping that raw on a re-import. |
-| The folder you choose for kept originals (read and write) | Copying originals there. It is granted while it is chosen. Clearing the setting or revoking it takes it away. |
+| The folder you choose for kept originals (read and write) | Copying originals there, and removing a copy it made when that conversion was not imported after all. It is granted while it is chosen. Clearing the setting or revoking it takes it away. |
 
 The plug-in asks for nothing else: no network, no catalog writes, no other folders. The file being
 imported and the import's scratch folder are lent to it for that call. The imported files are lent
@@ -120,6 +126,9 @@ it:
   because the disk is full). The DNG is left in the scratch folder, which Chromaforge clears when
   the import ends;
 - the import adds files where they are, or the app gave the import no scratch folder;
+- nobody started the import in the app and *Convert unattended imports too* is off;
+- the DNG was made but failed to import (Chromaforge imports the original in its place). A copy
+  of the original kept for it is removed again;
 - the plug-in's settings could not be read.
 
 Conversion time counts against the plug-in's per-call time budget (120 seconds). Very slow external
@@ -127,14 +136,9 @@ converters may hit it, and the file then imports unconverted.
 
 **Known limitations:**
 
-- Chromaforge does not yet tell a `beforeImport` hook whether the user started the import. Imports
-  nobody started (a watched folder, Auto Import, tethering, a command-line or MCP import) are
-  converted the same way as imports you start. A setting for "convert unattended imports" will
-  follow when the host sends that.
 - The DNG check catches a file that was cut short. It can't catch a converter that writes a
-  complete but wrong DNG. If a DNG that passed the check still fails to import, the import reports
-  that file as failed. It doesn't fall back to the original, so import that file again with its
-  extension left out of the lists.
+  complete but wrong DNG. If such a DNG fails to import, Chromaforge imports the original in its
+  place and the photo is marked *Not converted* (see above).
 
 ## Building
 

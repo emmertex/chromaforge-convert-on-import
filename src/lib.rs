@@ -5,19 +5,29 @@
 //!   app's own DNG converter (`convert.toDng`), those listed under *external* through the
 //!   installed converter chosen in *External converter* (DNGLab or Adobe DNG Converter, declared
 //!   with `"hooks": true` so they may run during imports, `program.run`). *Keep a copy of each
-//!   original* copies the raw into a folder the user chooses before the DNG replaces it.
+//!   original* copies the raw into a folder the user chooses before the DNG replaces it. *Convert
+//!   unattended imports too* decides whether imports nobody is there for (the host's `attended`
+//!   is `false`: Auto Import, watched folders, tethering, imports agents or plug-ins start) are
+//!   converted.
 //! - **`beforeImport`**: a listed file in an import that copies or moves is converted into the
 //!   import's scratch folder (`tmpDir`) and the reply `{"replace": dng, "temporary": true}` imports
-//!   the DNG instead; the host deletes it once the library has its copy. An external converter's
-//!   DNG is checked first (a TIFF/DNG whose raw image data lies inside the file). A raw this
-//!   plug-in converted before, whose DNG is still in the library, is skipped (`{"skip": true}`), so
-//!   a re-import neither converts nor keeps it again. Anything else, and every failure, imports the
-//!   original as it is: the reason goes to the plug-in's log and is noted for `afterImport`.
+//!   the DNG instead; the host deletes it once the library has its copy, and takes the raw's XMP
+//!   sidecar and companion JPEG along with it. An external converter's DNG is checked first (a
+//!   TIFF/DNG whose raw image data lies inside the file). A raw this plug-in converted before,
+//!   whose DNG is still in the library, is skipped (`{"skip": true}`), so a re-import neither
+//!   converts nor keeps it again. Anything else, and every failure, imports the original as it
+//!   is: the reason goes to the plug-in's log and is noted for `afterImport`. A conversion is
+//!   noted too (the DNG's name, the log line, a kept original's path), not yet logged: only the
+//!   host knows whether the DNG was imported.
 //! - **`afterImport`**: marks every imported photo whose file has a listed extension in the
-//!   read-only *DNG conversion* field ("Converted from IMG_1.CR2" or "Not converted: why"), records
-//!   each converted original (name, size, modification time → the photo) in the plug-in's
-//!   namespace for the re-import check, and says in its message how many were not converted. The
-//!   field values are written by the plug-in's job handler, so the app shows them when it ends.
+//!   read-only *DNG conversion* field ("Converted from IMG_1.CR2" or "Not converted: why"). A
+//!   photo whose `replacedFrom` is the raw and whose file is this plug-in's DNG was converted: the
+//!   conversion is logged now, and the original (name, size, modification time → the photo) is
+//!   recorded in the plug-in's namespace for the re-import check. A raw whose DNG was not imported
+//!   after all (it failed to import, `replacementFailed`, or a later plug-in passed it over) is
+//!   "Not converted", and the copy of its original kept for that conversion is removed. The
+//!   message says how many were not converted. The field values are written by the plug-in's job
+//!   handler, so the app shows them when it ends.
 //! - **Show Converter Setup…** (menu command): says which extensions go where, whether the
 //!   external converter is installed and allowed, and what a conversion does not carry over.
 //!
@@ -62,6 +72,7 @@ const MANIFEST: &str = r#"{
     {"key": "builtinExtensions", "label": "Convert with the built-in DNG converter (extensions, comma-separated, e.g. cr2, nef)", "type": "text", "default": ""},
     {"key": "externalExtensions", "label": "Convert with the external converter (extensions, comma-separated)", "type": "text", "default": ""},
     {"key": "externalConverter", "label": "External converter (DNGLab: Windows and Linux only)", "type": "choice", "options": ["DNGLab", "Adobe DNG Converter"], "default": "DNGLab"},
+    {"key": "convertUnattended", "label": "Convert unattended imports too (Auto Import, watched folders, tethering, imports agents or plug-ins start)", "type": "bool", "default": false},
     {"key": "keepOriginal", "label": "Keep a copy of each original raw that is converted", "type": "bool", "default": false},
     {"key": "originalsFolder", "label": "Folder for the kept originals", "type": "folder", "write": true}
   ],
@@ -151,6 +162,8 @@ struct Settings {
     builtin: Vec<String>,
     external: Vec<String>,
     program: Program,
+    /// Convert in imports nobody is there for (`attended: false`) too.
+    unattended: bool,
     keep_original: bool,
     /// The chosen folder for kept originals; empty while none is chosen.
     originals: String,
@@ -159,14 +172,13 @@ struct Settings {
 impl Settings {
     fn from_value(v: &Value) -> Self {
         let text = |k: &str| v.get(k).and_then(Value::as_str).unwrap_or("");
+        let flag = |k: &str| v.get(k).and_then(Value::as_bool).unwrap_or(false);
         Settings {
             builtin: parse_extensions(text("builtinExtensions")),
             external: parse_extensions(text("externalExtensions")),
             program: Program::from_setting(text("externalConverter")),
-            keep_original: v
-                .get("keepOriginal")
-                .and_then(Value::as_bool)
-                .unwrap_or(false),
+            unattended: flag("convertUnattended"),
+            keep_original: flag("keepOriginal"),
             originals: text("originalsFolder").trim().to_string(),
         }
     }
@@ -324,10 +336,48 @@ fn original_key(name: &str, size: u64, mtime: i64) -> String {
     )
 }
 
-/// The namespace record of why the file at `path` was not converted, for `afterImport` to show.
-/// Holds `{"why": text}`.
-fn reason_key(path: &str) -> String {
+/// The namespace record `beforeImport` leaves for `afterImport` about the file at `path`: `why`
+/// it was not converted, or, once converted, `dng` (the replacement's file name), `done` (the log
+/// line's tail) and `kept` (the original's copy this conversion made, if any).
+fn pending_key(path: &str) -> String {
     format!("pending:{:016x}", fnv64(&[path.as_bytes()]))
+}
+
+/// The fields of a [`pending_key`] record.
+const PENDING_FIELDS: [&str; 4] = ["why", "dng", "done", "kept"];
+
+/// A [`pending_key`] record as `afterImport` reads it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Pending {
+    why: Option<String>,
+    dng: Option<String>,
+    done: Option<String>,
+    kept: Option<String>,
+}
+
+impl Pending {
+    fn from_value(v: &Value) -> Self {
+        let text = |k: &str| {
+            v.get(k)
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        };
+        Pending {
+            why: text("why"),
+            dng: text("dng"),
+            done: text("done"),
+            kept: text("kept"),
+        }
+    }
+}
+
+/// Clears the [`pending_key`] record of `path` (best effort).
+fn clear_pending(path: &str) {
+    let key = pending_key(path);
+    for f in PENDING_FIELDS {
+        let _ = host::ns_set(&key, f, Value::Null);
+    }
 }
 
 /// What to do with one file.
@@ -343,11 +393,18 @@ enum Plan {
     },
 }
 
-/// Decides what happens to `path` in an import of `mode` with scratch folder `tmp_dir`.
-fn plan(settings: &Settings, path: &str, mode: &str, tmp_dir: &str) -> Plan {
+/// Decides what happens to `path` in an import of `mode` with scratch folder `tmp_dir`;
+/// `attended` says whether someone started the import and is there for it.
+fn plan(settings: &Settings, path: &str, mode: &str, attended: bool, tmp_dir: &str) -> Plan {
     let Some(converter) = settings.converter_for(&ext_of(path)) else {
         return Plan::Keep(None);
     };
+    if !attended && !settings.unattended {
+        return Plan::Keep(Some(
+            "nobody started this import in the app, and \"Convert unattended imports too\" is off"
+                .into(),
+        ));
+    }
     if mode != "copy" && mode != "move" {
         return Plan::Keep(Some(
             "the import adds files where they are, so it can't take a converted copy".into(),
@@ -385,8 +442,21 @@ fn not_converted(path: &str, why: &str) -> Value {
     host::log(&format!(
         "{path}: not converted, the original imports ({why})"
     ));
-    let _ = host::ns_set(&reason_key(path), "why", json!(why));
+    clear_pending(path);
+    let _ = host::ns_set(&pending_key(path), "why", json!(why));
     json!({})
+}
+
+/// A conversion `beforeImport` made: what `afterImport` needs once the host imported the DNG (or
+/// didn't).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Converted {
+    /// The DNG in the scratch folder.
+    dng: String,
+    /// The log line's tail: "with the built-in converter; original kept as …".
+    done: String,
+    /// The copy of the original this conversion made (not one kept before).
+    kept: Option<String>,
 }
 
 /// Converts a listed raw and imports the DNG instead; any failure imports the original.
@@ -401,7 +471,13 @@ fn before_import(req: &Request) -> Value {
             return json!({});
         }
     };
-    match plan(&settings, path, req.import_mode(), req.tmp_dir()) {
+    match plan(
+        &settings,
+        path,
+        req.import_mode(),
+        req.attended(),
+        req.tmp_dir(),
+    ) {
         Plan::Keep(None) => json!({}),
         Plan::Keep(Some(why)) => not_converted(path, &why),
         Plan::Convert { converter, keep_in } => {
@@ -412,9 +488,16 @@ fn before_import(req: &Request) -> Value {
                 return json!({"skip": true});
             }
             match convert(path, req.tmp_dir(), converter, keep_in.as_deref()) {
-                Ok(reply) => {
-                    let _ = host::ns_set(&reason_key(path), "why", Value::Null);
-                    reply
+                Ok(c) => {
+                    // logged by afterImport, once the host has imported the DNG in its place
+                    clear_pending(path);
+                    let key = pending_key(path);
+                    let _ = host::ns_set(&key, "dng", json!(file_name(&c.dng)));
+                    let _ = host::ns_set(&key, "done", json!(c.done));
+                    if let Some(k) = &c.kept {
+                        let _ = host::ns_set(&key, "kept", json!(k));
+                    }
+                    replace_with(&c.dng, true)
                 }
                 Err(e) => not_converted(path, &e),
             }
@@ -440,15 +523,15 @@ fn converted_before(path: &str) -> Option<String> {
     Some(photo)
 }
 
-/// Converts `path` into `tmp`, keeps the original in `keep_in` when asked, and answers with the
-/// temporary replacement. A DNG made before a failure stays in `tmp`, which the host clears when
-/// the import ends (`fs.remove` can't reach into it).
+/// Converts `path` into `tmp` and keeps the original in `keep_in` when asked. A DNG made before
+/// a failure stays in `tmp`, which the host clears when the import ends (`fs.remove` can't reach
+/// into it).
 fn convert(
     path: &str,
     tmp: &str,
     converter: Converter,
     keep_in: Option<&str>,
-) -> Result<Value, String> {
+) -> Result<Converted, String> {
     let (stem, _) = split_name(file_name(path));
     let out = first_free(tmp, stem, "dng", &mut |p| Ok(host::stat(p)?.is_some()))?;
     let note = match converter {
@@ -469,13 +552,16 @@ fn convert(
         Converter::BuiltIn => "the built-in converter".to_string(),
         Converter::External(p) => p.name().to_string(),
     };
-    let kept = match kept {
-        Some(Slot::Free(k)) => format!("; original kept as {k}"),
-        Some(Slot::Same(k)) => format!("; original already kept as {k}"),
-        None => String::new(),
+    let (kept_note, kept) = match kept {
+        Some(Slot::Free(k)) => (format!("; original kept as {k}"), Some(k)),
+        Some(Slot::Same(k)) => (format!("; original already kept as {k}"), None),
+        None => (String::new(), None),
     };
-    host::log(&format!("{path}: converted with {by}{note}{kept}"));
-    Ok(replace_with(&out, true))
+    Ok(Converted {
+        dng: out,
+        done: format!("with {by}{note}{kept_note}"),
+        kept,
+    })
 }
 
 /// Runs `program` on `path` to its end, checks the DNG it made and copies it to `out`. → a note
@@ -762,25 +848,59 @@ fn check_dng(
 /// What a conversion came to for one imported photo ([`outcome`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Outcome {
-    /// This plug-in replaced `original` with a DNG.
-    Converted { original: String },
-    /// A listed file imported as it was.
-    NotConverted,
+    /// The host imported this plug-in's DNG in place of the raw.
+    Converted,
+    /// A listed file imported as it was; `why`, and whether this is news for the log (the DNG was
+    /// made but not imported: `beforeImport` logged nothing).
+    NotConverted { why: String, log: bool },
     /// Not a listed file (or another plug-in's replacement): nothing to say.
     Unlisted,
 }
 
-/// The outcome for a photo imported from `origin`, by `settings`' lists.
-fn outcome(settings: &Settings, origin: &ImportOrigin) -> Outcome {
-    match &origin.replaced_from {
-        Some(original) if settings.lists(original) && ext_of(&origin.from) == "dng" => {
-            Outcome::Converted {
-                original: original.clone(),
+/// The file the import found for a photo imported from `origin`.
+fn found(origin: &ImportOrigin) -> &str {
+    origin.replaced_from.as_deref().unwrap_or(&origin.from)
+}
+
+/// The outcome for a photo imported from `origin`, by `settings`' lists and what `beforeImport`
+/// noted about the file the import found.
+fn outcome(settings: &Settings, origin: &ImportOrigin, pending: &Pending) -> Outcome {
+    if !settings.lists(found(origin)) {
+        return Outcome::Unlisted;
+    }
+    if origin.replaced_from.is_some() {
+        let ours = match &pending.dng {
+            Some(dng) => file_name(&origin.from).eq_ignore_ascii_case(dng),
+            // no note at all (it could not be written): a DNG in its place is taken as ours
+            None => pending.why.is_none() && ext_of(&origin.from) == "dng",
+        };
+        return if ours {
+            Outcome::Converted
+        } else if pending.dng.is_some() {
+            Outcome::NotConverted {
+                why: "another plug-in replaced its DNG".into(),
+                log: true,
             }
-        }
-        Some(_) => Outcome::Unlisted,
-        None if settings.lists(&origin.from) => Outcome::NotConverted,
-        None => Outcome::Unlisted,
+        } else {
+            Outcome::Unlisted
+        };
+    }
+    match (&pending.dng, &origin.replacement_failed) {
+        (Some(_), Some(_)) => Outcome::NotConverted {
+            why: "its DNG failed to import, so the original was imported".into(),
+            log: true,
+        },
+        (Some(_), None) => Outcome::NotConverted {
+            why: "the import passed its DNG over and imported the original".into(),
+            log: true,
+        },
+        (None, _) => Outcome::NotConverted {
+            why: pending
+                .why
+                .clone()
+                .unwrap_or_else(|| "see the plug-in's log".into()),
+            log: false,
+        },
     }
 }
 
@@ -811,8 +931,21 @@ fn after_import(req: &Request) -> Result<Value, String> {
         let (Some(id), Some(origin)) = (photo_id(photo), imported_from(photo)) else {
             continue;
         };
-        match outcome(&settings, &origin) {
-            Outcome::Converted { original } => {
+        let original = found(&origin).to_string();
+        if !settings.lists(&original) {
+            continue;
+        }
+        let pending = host::ns_get(&pending_key(&original))
+            .map(|v| Pending::from_value(&v))
+            .unwrap_or_default();
+        let result = outcome(&settings, &origin, &pending);
+        clear_pending(&original);
+        match &result {
+            Outcome::Converted => {
+                host::log(&format!(
+                    "{original}: converted {}",
+                    pending.done.as_deref().unwrap_or("to DNG")
+                ));
                 fields.push(json!([
                     id,
                     format!("Converted from {}", file_name(&original))
@@ -827,17 +960,27 @@ fn after_import(req: &Request) -> Result<Value, String> {
                     }
                 }
             }
-            Outcome::NotConverted => {
-                let key = reason_key(&origin.from);
-                let why = host::ns_get(&key)
-                    .ok()
-                    .and_then(|r| r.get("why").and_then(Value::as_str).map(str::to_string))
-                    .unwrap_or_else(|| "see the plug-in's log".into());
-                let _ = host::ns_set(&key, "why", Value::Null);
+            Outcome::NotConverted { why, log } => {
+                if *log {
+                    host::log(&format!("{original}: not converted, {why}"));
+                }
                 fields.push(json!([id, format!("Not converted: {why}")]));
                 unconverted += 1;
             }
             Outcome::Unlisted => {}
+        }
+        // a copy kept for a conversion that didn't happen is not one the user asked for
+        if result != Outcome::Converted
+            && let Some(kept) = &pending.kept
+        {
+            match host::remove(kept) {
+                Ok(()) => host::log(&format!(
+                    "{original}: removed {kept}, the copy kept for the conversion that wasn't imported"
+                )),
+                Err(e) => host::log(&format!(
+                    "{original}: {kept}, the copy kept for the conversion that wasn't imported, could not be removed ({e})"
+                )),
+            }
         }
     }
     if !fields.is_empty() {
@@ -961,10 +1104,14 @@ fn describe(s: &Settings, program: Option<ProgramState>) -> String {
     if s.builtin.is_empty() && external_only.is_empty() {
         lines.push("No extensions are listed, so nothing is converted.".into());
     }
-    lines.push("Only imports that copy or move into the library are converted, including imports nobody started (watched folders, Auto Import, tethering).".into());
+    lines.push("Only imports that copy or move into the library are converted.".into());
+    lines.push(if s.unattended {
+        "Imports nobody started in the app (Auto Import, watched folders, tethering, imports agents or plug-ins start) are converted too.".into()
+    } else {
+        "Imports nobody started in the app (Auto Import, watched folders, tethering, imports agents or plug-ins start) are not converted.".into()
+    });
     lines.push(
-        "A converted photo does not get the XMP sidecar or the companion JPEG beside its raw."
-            .into(),
+        "A converted photo keeps the XMP sidecar and the companion JPEG beside its raw.".into(),
     );
     lines.push(
         "A raw converted before whose DNG is still in the library is skipped on a re-import."
@@ -1123,8 +1270,9 @@ mod tests {
             &json!({"builtinExtensions": 5, "keepOriginal": "yes", "externalConverter": "Adobe DNG Converter",
             "originalsFolder": "  /arch  "}),
         );
-        assert!(s.builtin.is_empty() && !s.keep_original);
+        assert!(s.builtin.is_empty() && !s.keep_original && !s.unattended);
         assert_eq!(s.program, Program::Adobe);
+        assert!(Settings::from_value(&json!({"convertUnattended": true})).unattended);
         assert_eq!(s.originals, "/arch");
         assert_eq!(
             Settings::from_value(&Value::Null),
@@ -1153,32 +1301,38 @@ mod tests {
     #[test]
     fn plans() {
         let s = settings("cr2", "cr3");
-        assert_eq!(plan(&s, "/in/a.jpg", "copy", "/tmp"), Plan::Keep(None));
-        assert_eq!(plan(&s, "/in/noext", "copy", "/tmp"), Plan::Keep(None));
         assert_eq!(
-            plan(&s, "/in/a.CR2", "copy", "/tmp"),
+            plan(&s, "/in/a.jpg", "copy", true, "/tmp"),
+            Plan::Keep(None)
+        );
+        assert_eq!(
+            plan(&s, "/in/noext", "copy", true, "/tmp"),
+            Plan::Keep(None)
+        );
+        assert_eq!(
+            plan(&s, "/in/a.CR2", "copy", true, "/tmp"),
             Plan::Convert {
                 converter: Converter::BuiltIn,
                 keep_in: None
             }
         );
         assert_eq!(
-            plan(&s, "/in/a.cr3", "move", "/tmp"),
+            plan(&s, "/in/a.cr3", "move", true, "/tmp"),
             Plan::Convert {
                 converter: Converter::External(Program::DngLab),
                 keep_in: None
             }
         );
         assert!(matches!(
-            plan(&s, "/in/a.cr2", "add", "/tmp"),
+            plan(&s, "/in/a.cr2", "add", true, "/tmp"),
             Plan::Keep(Some(_))
         ));
         assert!(matches!(
-            plan(&s, "/in/a.cr2", "", "/tmp"),
+            plan(&s, "/in/a.cr2", "", true, "/tmp"),
             Plan::Keep(Some(_))
         ));
         assert!(matches!(
-            plan(&s, "/in/a.cr2", "copy", " "),
+            plan(&s, "/in/a.cr2", "copy", true, " "),
             Plan::Keep(Some(_))
         ));
 
@@ -1186,19 +1340,19 @@ mod tests {
         keep.keep_original = true;
         assert!(
             matches!(
-                plan(&keep, "/in/a.cr2", "copy", "/tmp"),
+                plan(&keep, "/in/a.cr2", "copy", true, "/tmp"),
                 Plan::Keep(Some(_))
             ),
             "no folder chosen"
         );
         assert_eq!(
-            plan(&keep, "/in/a.jpg", "copy", "/tmp"),
+            plan(&keep, "/in/a.jpg", "copy", true, "/tmp"),
             Plan::Keep(None),
             "unlisted files stay silent"
         );
         keep.originals = "/arch".into();
         assert_eq!(
-            plan(&keep, "/in/a.cr2", "copy", "/tmp"),
+            plan(&keep, "/in/a.cr2", "copy", true, "/tmp"),
             Plan::Convert {
                 converter: Converter::BuiltIn,
                 keep_in: Some("/arch".into())
@@ -1267,6 +1421,9 @@ mod tests {
         let mut keep = s.clone();
         keep.keep_original = true;
         assert!(describe(&keep, None).contains("no folder is chosen"));
+        assert!(describe(&keep, None).contains("are not converted"));
+        keep.unattended = true;
+        assert!(describe(&keep, None).contains("are converted too"));
     }
 
     #[test]
@@ -1333,8 +1490,8 @@ mod tests {
         assert_ne!(a, original_key("IMG_1.CR2", 100, 6));
         assert_ne!(a, original_key("IMG_2.CR2", 100, 5));
         assert!(a.starts_with("original:") && a.len() <= 128);
-        assert_ne!(reason_key("/a/IMG_1.CR2"), reason_key("/b/IMG_1.CR2"));
-        assert!(reason_key(&"x".repeat(10_000)).len() <= 128);
+        assert_ne!(pending_key("/a/IMG_1.CR2"), pending_key("/b/IMG_1.CR2"));
+        assert!(pending_key(&"x".repeat(10_000)).len() <= 128);
         // the parts are separated: ("ab", "c") is not ("a", "bc")
         assert_ne!(fnv64(&[b"ab", b"c"]), fnv64(&[b"a", b"bc"]));
     }
@@ -1452,32 +1609,95 @@ mod tests {
         }
     }
 
+    /// What `beforeImport` notes after converting to `dng`.
+    fn made(dng: &str, kept: Option<&str>) -> Pending {
+        Pending {
+            dng: Some(dng.into()),
+            done: Some("with the built-in converter".into()),
+            kept: kept.map(str::to_string),
+            ..Pending::default()
+        }
+    }
+
     #[test]
     fn import_outcomes() {
         let s = settings("cr2", "cr3");
+        let none = Pending::default();
+        let ours = made("IMG_1.dng", Some("/k/IMG_1.CR2"));
+        // the host imported our DNG in the raw's place (its path may be spelled differently)
         assert_eq!(
-            outcome(&s, &origin("/t/IMG_1.dng", Some("/card/IMG_1.CR2"))),
-            Outcome::Converted {
-                original: "/card/IMG_1.CR2".into()
+            outcome(
+                &s,
+                &origin("C:\\t\\IMG_1.DNG", Some("/card/IMG_1.CR2")),
+                &ours
+            ),
+            Outcome::Converted
+        );
+        // no note could be written: a DNG in the raw's place is taken as ours
+        assert_eq!(
+            outcome(&s, &origin("/t/IMG_1.dng", Some("/card/IMG_1.CR2")), &none),
+            Outcome::Converted
+        );
+        // its DNG failed to import and the host imported the original instead
+        let failed = ImportOrigin {
+            replacement_failed: Some("/t/IMG_1.dng".into()),
+            ..origin("/card/IMG_1.CR2", None)
+        };
+        assert!(matches!(
+            outcome(&s, &failed, &ours),
+            Outcome::NotConverted { why, log: true } if why.contains("failed to import")
+        ));
+        // the replacement was passed over
+        assert!(matches!(
+            outcome(&s, &origin("/card/IMG_1.CR2", None), &ours),
+            Outcome::NotConverted { log: true, .. }
+        ));
+        // beforeImport's reason, already logged there
+        let why = Pending {
+            why: Some("the import adds files where they are".into()),
+            ..Pending::default()
+        };
+        assert_eq!(
+            outcome(&s, &origin("/card/IMG_1.CR3", None), &why),
+            Outcome::NotConverted {
+                why: "the import adds files where they are".into(),
+                log: false
             }
         );
+        assert!(matches!(
+            outcome(&s, &origin("/card/IMG_1.CR3", None), &none),
+            Outcome::NotConverted { log: false, .. }
+        ));
         assert_eq!(
-            outcome(&s, &origin("/card/IMG_1.CR3", None)),
-            Outcome::NotConverted
-        );
-        assert_eq!(
-            outcome(&s, &origin("/card/IMG_1.JPG", None)),
+            outcome(&s, &origin("/card/IMG_1.JPG", None), &none),
             Outcome::Unlisted
         );
-        // another plug-in's replacement is not ours to mark
+        // another plug-in's replacement is not ours to mark...
         assert_eq!(
-            outcome(&s, &origin("/t/IMG_1.tif", Some("/card/IMG_1.CR2"))),
+            outcome(&s, &origin("/t/IMG_1.tif", Some("/card/IMG_1.CR2")), &none),
             Outcome::Unlisted
         );
         assert_eq!(
-            outcome(&s, &origin("/t/IMG_1.dng", Some("/card/IMG_1.NEF"))),
+            outcome(&s, &origin("/t/IMG_1.dng", Some("/card/IMG_1.CR2")), &why),
             Outcome::Unlisted
         );
+        assert_eq!(
+            outcome(&s, &origin("/t/IMG_1.dng", Some("/card/IMG_1.NEF")), &ours),
+            Outcome::Unlisted
+        );
+        // ...but when it replaced our DNG, ours was not converted
+        assert!(matches!(
+            outcome(&s, &origin("/t/other.dng", Some("/card/IMG_1.CR2")), &ours),
+            Outcome::NotConverted { log: true, .. }
+        ));
+        assert_eq!(
+            Pending::from_value(&json!({"dng": "a.dng", "done": "", "kept": 3})),
+            Pending {
+                dng: Some("a.dng".into()),
+                ..Pending::default()
+            }
+        );
+        assert_eq!(Pending::from_value(&Value::Null), Pending::default());
         assert_eq!(photo_id(&json!({"id": 7})), Some("7".into()));
         assert_eq!(photo_id(&json!({"id": "7"})), Some("7".into()));
         assert_eq!(photo_id(&json!({"id": null})), None);

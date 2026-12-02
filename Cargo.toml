@@ -14,7 +14,7 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 # The guest SDK at the commit whose host features this plug-in uses (keep plugin-stamp at the same rev).
-lcc-plugin-sdk = { git = "https://github.com/emmertex/chromaforge", rev = "e3433d7cca02e57f83583ea0bcd2790ba4b6fb97" }
+lcc-plugin-sdk = { git = "https://github.com/emmertex/chromaforge", rev = "ed8459b081dadd7bf596c90cfc47b6e6085e75c9" }
 
 [profile.release]
 opt-level = "s"
