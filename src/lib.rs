@@ -93,7 +93,7 @@ const FIELDS_PER_CALL: usize = 200;
 const SAME_FILE_PROBE: u64 = 64 * 1024;
 /// Where DNGLab runs: the manifest has no way to name a macOS command-line program.
 const DNGLAB_MAC_HINT: &str =
-    "DNGLab can only be started on Windows and Linux; on macOS choose Adobe DNG Converter";
+    "(on macOS, DNGLab can't be started: choose Adobe DNG Converter there)";
 
 /// An installed converter the manifest declares.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
